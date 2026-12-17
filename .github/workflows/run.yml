@@ -1,0 +1,88 @@
+name: run
+on:
+  push:
+    branches: ['run-*']
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          r = json.load(open('run.json'))
+          jobs = []
+          for kind, key in (('suite', 'suite_shards'), ('mutation', 'mutation_shards'), ('tests', 'suite_shards')):
+              if r['mode'] == kind or (r['mode'] == 'full' and kind != 'tests'):
+                  n = int(r[key])
+                  jobs += [{'kind': kind, 'shard': i, 'of': n, 'os': 'ubuntu-latest', 'label': kind} for i in range(1, n + 1)]
+          mac_kind = 'tests' if r['mode'] == 'tests' else 'suite'
+          mac = int(r.get('mac_shards', 0))
+          if r['mode'] != 'mutation' and mac > 0:
+              jobs += [{'kind': mac_kind, 'shard': i, 'of': mac, 'os': 'macos-latest', 'label': mac_kind + '-mac'} for i in range(1, mac + 1)]
+          print('matrix=' + json.dumps({'include': jobs}))
+          PY
+  work:
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: run
+        id: run
+        shell: bash
+        env:
+          SEALED_KEY: ${{ secrets.SEALED_KEY }}
+          KIND: ${{ matrix.kind }}
+          SHARD: ${{ matrix.shard }}
+          OF: ${{ matrix.of }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          set +e
+          W="$RUNNER_TEMP/w"
+          mkdir -p "$W/in" "$W/o" "$W/pack" "$W/bin"
+          if [ "$RUNNER_OS_NAME" = macOS ]; then
+            ln -sf /bin/bash "$W/bin/bash"
+            export PATH="$W/bin:$PATH"
+          fi
+          start=$SECONDS
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SEALED_KEY -in payload.tar.enc -out "$W/p.tgz" 2>/dev/null
+          rc=$?
+          if [ "$rc" = 0 ]; then
+            tar xzf "$W/p.tgz" -C "$W/in" 2>/dev/null
+            rc=$?
+          fi
+          if [ "$rc" = 0 ]; then
+            (cd "$W/in" && bash run-inside.sh "$KIND" "$SHARD" "$OF") > "$W/pack/out.log" 2>&1
+            rc=$?
+          fi
+          secs=$((SECONDS - start))
+          printf 'kind=%s shard=%s/%s exit=%s secs=%s\n' "$KIND" "$SHARD" "$OF" "$rc" "$secs"
+          grep -E '^[a-z_]+=[0-9]+$' "$W/in/summary.txt" 2>/dev/null
+          cp "$W/in/summary.txt" "$W/pack/summary.txt" 2>/dev/null
+          printf 'kind=%s\nshard=%s\nof=%s\nexit=%s\nsecs=%s\n' "$KIND" "$SHARD" "$OF" "$rc" "$secs" > "$W/pack/meta.txt"
+          tar czf "$W/r.tgz" -C "$W/pack" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:SEALED_KEY -in "$W/r.tgz" -out "$W/o/out.enc" 2>/dev/null
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: o-${{ matrix.label }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/w/o/out.enc
+          retention-days: 3
+          if-no-files-found: error
+      - name: status
+        if: steps.run.outputs.rc != '0'
+        run: exit 1
